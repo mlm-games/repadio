@@ -4167,7 +4167,7 @@ dependencies = [
  "repose-material",
  "repose-platform",
  "repose-ui",
- "rlobkit-app-events 0.6.1",
+ "rlobkit-app-events",
  "rlobkit-dialogs",
  "serde",
  "symphonia",
@@ -4293,7 +4293,7 @@ dependencies = [
  "repose-render-wgpu",
  "repose-text",
  "repose-ui",
- "rlobkit-app-events 0.8.9",
+ "rlobkit-app-events",
  "rustc-hash 2.1.3",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -4406,22 +4406,6 @@ dependencies = [
 
 [[package]]
 name = "rlobkit-app-events"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "598be9318d3d9206b46b8d2a28dec3005e2223095e5de28265ecc788378bf98c"
-dependencies = [
- "jni",
- "jni-min-helper",
- "log",
- "paranoid-android",
- "rlobkit-core 0.6.1",
- "tracing",
- "tracing-log",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rlobkit-app-events"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6a0edf47ac93829de13e2f49db8a3fe4b479d1e2aa494eed25617b251086b61"
@@ -4430,23 +4414,10 @@ dependencies = [
  "jni-min-helper",
  "log",
  "paranoid-android",
- "rlobkit-core 0.8.9",
+ "rlobkit-core",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "rlobkit-core"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29dfed1a049590467a35cccd5d6bc65c3733f2c7f22da9f620c9a4f84278efc5"
-dependencies = [
- "bytes",
- "dirs",
- "mime_guess",
- "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -4464,9 +4435,9 @@ dependencies = [
 
 [[package]]
 name = "rlobkit-dialogs"
-version = "0.6.1"
+version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd911dd3ed2eaf1a8658f49bf26d67e43a28d16805c066272f8c3fbba239f351"
+checksum = "ea8f288433bdf879cec500dea9e35443238efac13cd65cd3ddecc79d7b8ef8c4"
 dependencies = [
  "bytes",
  "futures-lite",
@@ -4477,7 +4448,7 @@ dependencies = [
  "mime_guess",
  "ndk-context",
  "rfd",
- "rlobkit-core 0.6.1",
+ "rlobkit-core",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
