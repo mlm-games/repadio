@@ -2269,7 +2269,6 @@ fn PlaylistList(
 
     LazyColumn(
         list,
-        68.0f32,
         |entry: &Entry| entry.id,
         {
             let current = current.clone();

@@ -23,10 +23,10 @@ pls = "0.2"
 game-utils = "0.4"
 serde = { version = "1", features = ["derive"] }
 
-repose-core = "0.31"
-repose-ui = "0.31"
-repose-material = "0.31"
-repose-platform = "0.31"
+repose-core = "0.39"
+repose-ui = "0.39"
+repose-material = "0.39"
+repose-platform = "0.39"
 
 web-workers = "0.3"
 
