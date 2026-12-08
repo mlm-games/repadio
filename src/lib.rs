@@ -993,7 +993,7 @@ fn App(
     let playlist_len = playlist.get().len();
 
     let top_bar = m3::TopAppBar(
-        Row(Modifier::new().gap(10.0.dp())).child((
+        Row(Modifier::new().gap(10.0.dp()).align_items(AlignItems::CENTER)).child((
             Icon(Symbols::graphic_eq)
                 .size(22.0.sp())
                 .color(theme().primary),
@@ -1244,6 +1244,7 @@ fn NowPlayingCard(
                             .child(m3::CircularProgressIndicator(
                                 None,
                                 m3::CircularProgressIndicatorConfig {
+                                    modifier: Modifier::new().key(7101),
                                     color: theme().primary,
                                     ..Default::default()
                                 },
@@ -1631,6 +1632,7 @@ fn FullscreenVideo(
             .child(m3::CircularProgressIndicator(
                 None,
                 m3::CircularProgressIndicatorConfig {
+                    modifier: Modifier::new().key(7102),
                     color: theme().primary,
                     ..Default::default()
                 },
@@ -2249,7 +2251,7 @@ fn EmptyPlaylist(pending: PendingFiles) -> View {
                 },
                 m3::ButtonConfig::default(),
                 || {
-                    Row(Modifier::new().gap(8.0.dp()))
+                    Row(Modifier::new().gap(8.0.dp()).align_items(AlignItems::CENTER))
                         .child((Icon(Symbols::add), Text("Add files")))
                 },
             ),
