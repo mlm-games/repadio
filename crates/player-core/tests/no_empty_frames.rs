@@ -90,8 +90,7 @@ fn play_through(expect: &Expect) -> (usize, usize) {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(f) => {
                 let y_expected = f.width as usize * f.height as usize;
-                let uv_expected =
-                    ((f.width as usize + 1) / 2 * 2) * ((f.height as usize + 1) / 2);
+                let uv_expected = ((f.width as usize + 1) / 2 * 2) * ((f.height as usize + 1) / 2);
                 if f.width == 0 || f.height == 0 {
                     structural.push(format!("frame {frames}: zero dimensions"));
                 } else if f.y_plane.len() != y_expected {
@@ -117,11 +116,7 @@ fn play_through(expect: &Expect) -> (usize, usize) {
     }
     let _ = p.pause();
 
-    assert!(
-        frames > 0,
-        "{} produced no frames",
-        expect.path
-    );
+    assert!(frames > 0, "{} produced no frames", expect.path);
     assert_eq!(
         structural,
         Vec::<String>::new(),

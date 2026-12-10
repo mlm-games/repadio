@@ -580,8 +580,13 @@ pub async fn wasm_main() {
 
     player_platform::init();
 
-    let player = AudioPlayer::spawn_with_prefs(settings.video_prefs())
-        .expect("failed to spawn audio player");
+    let player = match AudioPlayer::spawn_with_prefs(settings.video_prefs()) {
+        Ok(player) => player,
+        Err(err) => {
+            log::error!("failed to spawn audio player: {err}");
+            return;
+        }
+    };
     let video_sink = Rc::new(RefCell::new(VideoSink::new(
         player.video_rx(),
         player.clone(),
@@ -993,7 +998,10 @@ fn App(
     let playlist_len = playlist.get().len();
 
     let top_bar = m3::TopAppBar(
-        Row(Modifier::new().gap(10.0.dp()).align_items(AlignItems::CENTER)).child((
+        Row(Modifier::new()
+            .gap(10.0.dp())
+            .align_items(AlignItems::CENTER))
+        .child((
             Icon(Symbols::graphic_eq)
                 .size(22.0.sp())
                 .color(theme().primary),
@@ -2251,8 +2259,10 @@ fn EmptyPlaylist(pending: PendingFiles) -> View {
                 },
                 m3::ButtonConfig::default(),
                 || {
-                    Row(Modifier::new().gap(8.0.dp()).align_items(AlignItems::CENTER))
-                        .child((Icon(Symbols::add), Text("Add files")))
+                    Row(Modifier::new()
+                        .gap(8.0.dp())
+                        .align_items(AlignItems::CENTER))
+                    .child((Icon(Symbols::add), Text("Add files")))
                 },
             ),
             Spacer(),

@@ -642,6 +642,32 @@ fn audio_thread_wasm(
     shared: Arc<Shared>,
     video_tx: &crossbeam_channel::Sender<video::DecodedVideoFrame>,
 ) -> Result<()> {
+    let isolated = js_sys::Reflect::get(
+        &js_sys::global(),
+        &wasm_bindgen::JsValue::from_str("crossOriginIsolated"),
+    )
+    .map(|value| value.as_bool().unwrap_or(false))
+    .unwrap_or(false);
+    if !isolated {
+        if let Some(window) = web_sys::window() {
+            let storage = window.session_storage().ok().flatten();
+            let seen = storage
+                .as_ref()
+                .and_then(|storage| storage.get_item("repadio-coi-reload").ok())
+                .flatten()
+                .is_some();
+            if !seen {
+                if let Some(storage) = &storage {
+                    let _ = storage.set_item("repadio-coi-reload", "1");
+                }
+                let _ = window.location().reload();
+            }
+        }
+        return Err(anyhow!(
+            "cross-origin isolation unavailable; COI service worker reload required for the audio worker"
+        ));
+    }
+
     #[cfg(target_feature = "atomics")]
     let host = cpal::available_hosts()
         .iter()
@@ -1261,7 +1287,10 @@ fn handle_video_packet(
         .stall_since
         .map(|t| t.elapsed().as_millis())
         .unwrap_or(0);
-    let stall_floor_ms = state.decoder.stall_watchdog_floor(state.hw_ever_output).as_millis();
+    let stall_floor_ms = state
+        .decoder
+        .stall_watchdog_floor(state.hw_ever_output)
+        .as_millis();
     if state.stall_packets >= 10
         && stall_elapsed_ms >= stall_floor_ms
         && state.decoder.is_hardware()
@@ -2246,7 +2275,8 @@ fn seek_to_sync_sample(
     )?;
 
     // Read up to the first packet of the video track, then undo the read.
-    let Some((landing_time, is_sync)) = next_video_packet(format, track_id, codec, time_base)? else {
+    let Some((landing_time, is_sync)) = next_video_packet(format, track_id, codec, time_base)?
+    else {
         // Nothing left to read: the caller finds out on its next packet.
         return Ok(());
     };
@@ -2319,7 +2349,10 @@ fn next_video_packet(
             continue;
         }
         let Some(time) = time_base.calc_time(packet.pts) else {
-            log::warn!("video packet PTS {:?} is not a usable seek time", packet.pts);
+            log::warn!(
+                "video packet PTS {:?} is not a usable seek time",
+                packet.pts
+            );
             continue;
         };
         return Ok(Some((time, codec.packet_is_sync(&packet.data))));

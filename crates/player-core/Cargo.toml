@@ -33,6 +33,6 @@ cpal = { workspace = true, features = ["wasm-bindgen", "audioworklet"] }
 js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["Window", "console"] }
+web-sys = { workspace = true, features = ["Window", "console", "Location", "Storage"] }
 web-workers.workspace = true
 wasodecs = "0.3"
