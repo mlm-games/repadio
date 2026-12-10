@@ -1191,6 +1191,9 @@ impl VideoDecoder {
         // Cast MaybeUninit<u8> → u8 (same layout) for direct writing.
         let dst: &mut [u8] =
             unsafe { std::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast(), size) };
+        // Rows past a truncated plane's data stay zeroed (black) rather than
+        // uninitialized, keeping assume_init sound on corrupt input.
+        dst.fill(0);
         match data {
             videoson::PlaneData::U8(s) => {
                 for row in 0..height {
@@ -1217,7 +1220,7 @@ impl VideoDecoder {
                 }
             }
         }
-        // Safety: all `size` elements were written above.
+        // Safety: dst was zero-filled above, so every element is initialized.
         unsafe { arc.assume_init() }
     }
 
