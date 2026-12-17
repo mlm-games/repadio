@@ -1,6 +1,4 @@
 use std::{
-    fs::File,
-    io::Cursor,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -17,27 +15,26 @@ use std::thread;
 use web_workers as thread;
 
 use anyhow::{Context, Result, anyhow};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
-use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
+use crossbeam_channel::{Receiver, Sender, TrySendError, unbounded};
+use miniter_audio::playback::{
+    FrameClock, Gain, OutputDevice, OutputStream, SampleReceiver, SampleSender, StreamResampler,
+    sample_queue,
+};
+use muxfin::demux::media::{self, VideoCodecKind, packet_pts_us, seek_to_sync_sample};
+use rediakit_bitstream::sync::hevc_hvcc_has_rasl;
 
-use symphonia::{
-    core::{
-        codecs::{
-            CodecParameters,
-            audio::{AudioDecoder, AudioDecoderOptions},
-            registry::CodecRegistry,
-            video::well_known as video_codec_ids,
-        },
-        errors::Error as SymphoniaError,
-        formats::{FormatOptions, SeekMode, SeekTo, TrackType, probe::Hint},
-        io::{MediaSourceStream, MediaSourceStreamOptions},
-        meta::{MetadataOptions, MetadataRevision, StandardTag},
-        packet::Packet as SymphoniaPacket,
-        units::{Time, TimeBase},
+use symphonia::core::{
+    codecs::{
+        CodecParameters,
+        audio::{AudioDecoder, AudioDecoderOptions},
+        registry::CodecRegistry,
+        video::well_known as video_codec_ids,
     },
-    default::get_probe,
+    errors::Error as SymphoniaError,
+    formats::{SeekMode, TrackType},
+    meta::{MetadataRevision, StandardTag},
+    packet::Packet as SymphoniaPacket,
+    units::{Time, TimeBase},
 };
 
 fn get_codecs() -> &'static CodecRegistry {
@@ -178,7 +175,6 @@ enum Command {
     SetVolume(f32),
     SetMuted(bool),
     ToggleMute,
-    SetSpeed(f32),
     SetVideoPrefs(video::VideoDecoderPrefs),
     Shutdown,
 }
@@ -223,22 +219,21 @@ impl AudioPlayer {
 
 struct Shared {
     status: Mutex<PlayerSnapshot>,
-    is_playing: AtomicBool,
+    is_playing: Arc<AtomicBool>,
+    output_healthy: OnceLock<Arc<AtomicBool>>,
     /// Frames played at the OUTPUT sample rate since the last position base.
-    played_frames: AtomicU64,
+    played_frames: FrameClock,
     /// Media-time position base in output frames (set on seek), added to
     /// `played_frames * playback_rate` to derive the current position.
     base_media_frames: AtomicU64,
     output_sample_rate: AtomicU32,
     /// Current output gain applied in the CPAL callback. Zeroed while muted.
-    volume_bits: AtomicU32,
+    gain: Gain,
     /// Logical volume to restore on unmute (never zeroed by mute).
     unmute_volume_bits: AtomicU32,
     muted: AtomicBool,
     /// Playback rate in (0.25 ..= 4.0), 1.0 = normal.
     playback_rate_bits: AtomicU32,
-    /// Bumped on every `set_speed` so the decode loop rebuilds the resampler.
-    speed_serial: AtomicU64,
     /// Incremented on every `decode_file_to_queue` call to signal a new
     /// file load. VideoSink uses this to distinguish new-file from seek.
     load_serial: AtomicU64,
@@ -263,7 +258,7 @@ struct Shared {
 // CPAL streams are not `Send`/`Sync`, so need thread-local storage for wasm.
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static AUDIO_STREAM: std::cell::OnceCell<cpal::Stream> = const { std::cell::OnceCell::new() };
+    static AUDIO_STREAM: std::cell::OnceCell<OutputStream> = const { std::cell::OnceCell::new() };
 }
 
 impl AudioPlayer {
@@ -274,15 +269,15 @@ impl AudioPlayer {
     pub fn spawn_with_prefs(prefs: video::VideoDecoderPrefs) -> Result<Self> {
         let shared = Arc::new(Shared {
             status: Mutex::new(PlayerSnapshot::default()),
-            is_playing: AtomicBool::new(false),
-            played_frames: AtomicU64::new(0),
+            is_playing: Arc::new(AtomicBool::new(false)),
+            output_healthy: OnceLock::new(),
+            played_frames: FrameClock::new(),
             base_media_frames: AtomicU64::new(0),
             output_sample_rate: AtomicU32::new(48_000),
-            volume_bits: AtomicU32::new(1.0f32.to_bits()),
+            gain: Gain::default(),
             unmute_volume_bits: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
             playback_rate_bits: AtomicU32::new(1.0f32.to_bits()),
-            speed_serial: AtomicU64::new(0),
             load_serial: AtomicU64::new(0),
             seek_serial: AtomicU64::new(0),
             resume_intent: AtomicBool::new(true),
@@ -298,8 +293,8 @@ impl AudioPlayer {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (stream, sample_tx, flush_rx, out_channels, out_sample_rate) =
-                create_cpal_stream(&shared)?;
+            let (stream, queue) = AudioQueue::open(&shared)?;
+            stream.play()?;
 
             let thread_video_tx = video_tx.clone();
 
@@ -311,15 +306,8 @@ impl AudioPlayer {
                     move || {
                         let stream = stream;
 
-                        let result = run_command_loop(
-                            &rx,
-                            &sample_tx,
-                            &flush_rx,
-                            &thread_shared,
-                            out_channels,
-                            out_sample_rate,
-                            &thread_video_tx,
-                        );
+                        let result =
+                            run_command_loop(&rx, &queue, &thread_shared, &thread_video_tx);
 
                         drop(stream);
 
@@ -392,7 +380,7 @@ impl AudioPlayer {
         let rate = shared.output_sample_rate.load(Ordering::Acquire).max(1);
         let base = (position.as_secs_f64() * rate as f64) as u64;
         shared.base_media_frames.store(base, Ordering::Release);
-        shared.played_frames.store(0, Ordering::Release);
+        shared.played_frames.reset();
         let serial = shared.seek_serial.fetch_add(1, Ordering::AcqRel) + 1;
         self.send(Command::Seek(position, serial))
     }
@@ -404,7 +392,7 @@ impl AudioPlayer {
             .unmute_volume_bits
             .store(v.to_bits(), Ordering::Release);
         if !shared.muted.load(Ordering::Acquire) {
-            shared.volume_bits.store(v.to_bits(), Ordering::Release);
+            shared.gain.set(v);
         }
         {
             let mut s = lock_status(shared);
@@ -420,23 +408,37 @@ impl AudioPlayer {
     }
     /// Playback rate in `0.25 ..= 4.0`; `1.0` is normal speed.
     pub fn set_speed(&self, speed: f32) -> Result<()> {
+        if !speed.is_finite() {
+            anyhow::bail!("invalid playback rate");
+        }
         let s = speed.clamp(0.25, 4.0);
         // Fold wall progress into the media base so the clock doesn't jump.
         let shared = &self.inner.shared;
         let old = f32::from_bits(shared.playback_rate_bits.load(Ordering::Acquire));
-        let played = shared.played_frames.load(Ordering::Acquire);
+        if s == old {
+            return Ok(());
+        }
+        let played = shared.played_frames.take();
         let add = (played as f64 * old as f64).round() as u64;
         shared.base_media_frames.fetch_add(add, Ordering::AcqRel);
-        shared.played_frames.store(0, Ordering::Release);
         shared
             .playback_rate_bits
             .store(s.to_bits(), Ordering::Release);
-        shared.speed_serial.fetch_add(1, Ordering::Release);
-        {
+        let state = {
             let mut st = lock_status(shared);
             st.playback_rate = s;
+            st.state
+        };
+        if matches!(
+            state,
+            PlaybackState::Playing
+                | PlaybackState::Paused
+                | PlaybackState::Buffering
+                | PlaybackState::Loading
+        ) {
+            self.seek(self.position())?;
         }
-        self.send(Command::SetSpeed(s))
+        Ok(())
     }
     pub fn playback_rate(&self) -> f32 {
         f32::from_bits(self.inner.shared.playback_rate_bits.load(Ordering::Acquire))
@@ -467,7 +469,7 @@ impl AudioPlayer {
         let rate = shared.output_sample_rate.load(Ordering::Acquire).max(1) as f64;
         let speed = f32::from_bits(shared.playback_rate_bits.load(Ordering::Acquire)) as f64;
         let frames = shared.base_media_frames.load(Ordering::Acquire) as f64
-            + shared.played_frames.load(Ordering::Acquire) as f64 * speed;
+            + shared.played_frames.consumed() as f64 * speed;
         Duration::from_secs_f64(frames / rate)
     }
 
@@ -489,25 +491,14 @@ impl AudioPlayer {
     }
 }
 
-/// Convert a `MediaSource` into a Symphonia `MediaSourceStream` + `Hint`.
-fn media_source_stream(src: MediaSource) -> Result<(MediaSourceStream<'static>, Hint)> {
-    match src {
+fn open_media(src: MediaSource) -> Result<Box<dyn symphonia::core::formats::FormatReader>> {
+    let (stream, ext) = match src {
         MediaSource::Path(path) => {
-            let file =
-                File::open(&path).with_context(|| format!("failed to open {}", path.display()))?;
-            if let Ok(md) = file.metadata()
-                && md.len() == 0
-            {
+            if path.metadata().is_ok_and(|m| m.len() == 0) {
                 anyhow::bail!("empty file {} (0 bytes on disk)", path.display());
             }
-            let mut hint = Hint::new();
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                hint.with_extension(&ext.to_lowercase());
-            }
-            Ok((
-                MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default()),
-                hint,
-            ))
+            media::open_mss_from_path(&path)
+                .with_context(|| format!("failed to open {}", path.display()))?
         }
         MediaSource::Bytes { name, bytes } => {
             if bytes.is_empty() {
@@ -515,21 +506,10 @@ fn media_source_stream(src: MediaSource) -> Result<(MediaSourceStream<'static>, 
                     "empty file bytes for {name} (0 bytes): the file picker returned no data, re-pick the file"
                 );
             }
-            log::info!("media source bytes: {name} ({} bytes)", bytes.len());
-            let cursor = Cursor::new(bytes);
-            let mut hint = Hint::new();
-            if let Some(ext) = std::path::Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-            {
-                hint.with_extension(&ext.to_lowercase());
-            }
-            Ok((
-                MediaSourceStream::new(Box::new(cursor), MediaSourceStreamOptions::default()),
-                hint,
-            ))
+            media::open_mss_from_bytes(bytes, Path::new(&name).extension().and_then(|e| e.to_str()))
         }
-    }
+    };
+    media::probe(stream, ext.as_deref()).context("unsupported or unreadable media container")
 }
 
 pub fn probe_track_meta(path: &Path) -> TrackMeta {
@@ -539,26 +519,10 @@ pub fn probe_track_meta(path: &Path) -> TrackMeta {
 pub fn probe_media_source(source: MediaSource) -> TrackMeta {
     let mut meta = TrackMeta::default();
 
-    let (mss, hint) = match media_source_stream(source.clone()) {
-        Ok(v) => v,
+    let mut reader = match open_media(source.clone()) {
+        Ok(reader) => reader,
         Err(e) => {
             log::warn!("probe_media_source({}): {e:#}", source.display_name());
-            return meta;
-        }
-    };
-
-    let mut reader = match get_probe().probe(
-        &hint,
-        mss,
-        FormatOptions::default(),
-        MetadataOptions::default(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!(
-                "probe_media_source({}): probe failed: {e}",
-                source.display_name()
-            );
             return meta;
         }
     };
@@ -567,13 +531,13 @@ pub fn probe_media_source(source: MediaSource) -> TrackMeta {
         apply_revision(&mut meta, rev);
     }
 
-    if let Some(track) = reader.first_track_known_codec(TrackType::Audio)
+    if let Some(track) = media::track(&*reader, TrackType::Audio)
         && let Some(CodecParameters::Audio(params)) = &track.codec_params
         && let (Some(frames), Some(rate)) = (track.num_frames, params.sample_rate)
         && rate > 0
     {
         meta.duration = Some(Duration::from_secs_f64(frames as f64 / rate as f64));
-    } else if let Some(track) = reader.first_track_known_codec(TrackType::Video) {
+    } else if let Some(track) = media::track(&*reader, TrackType::Video) {
         meta.duration = track_duration_secs(track);
     }
 
@@ -668,84 +632,17 @@ fn audio_thread_wasm(
         ));
     }
 
-    #[cfg(target_feature = "atomics")]
-    let host = cpal::available_hosts()
-        .iter()
-        .find(|id| **id == cpal::HostId::AudioWorklet)
-        .and_then(|id| cpal::host_from_id(*id).ok())
-        .unwrap_or_else(cpal::default_host);
-    #[cfg(not(target_feature = "atomics"))]
-    let host = cpal::default_host();
-
-    let device = host
-        .default_output_device()
-        .context("no default output audio device")?;
-
-    let supported = device
-        .default_output_config()
-        .context("failed to query default output config")?;
-
-    let sample_format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
-
-    let out_channels = config.channels as usize;
-    let out_sample_rate = config.sample_rate;
-
-    shared
-        .output_sample_rate
-        .store(out_sample_rate, Ordering::Release);
-
-    let queue_seconds = 4usize;
-    let queue_capacity = out_sample_rate as usize * out_channels * queue_seconds;
-    let (sample_tx, sample_rx) = bounded::<f32>(queue_capacity);
-    let flush_rx = sample_rx.clone();
-
-    let err_fn = |err| web_sys::console::log_1(&format!("CPAL stream error: {err}").into());
-
-    let stream = match sample_format {
-        cpal::SampleFormat::F32 => device.build_output_stream(
-            config,
-            make_f32_callback(sample_rx, shared.clone(), out_channels),
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::I16 => device.build_output_stream(
-            config,
-            make_i16_callback(sample_rx, shared.clone(), out_channels),
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::U16 => device.build_output_stream(
-            config,
-            make_u16_callback(sample_rx, shared.clone(), out_channels),
-            err_fn,
-            None,
-        )?,
-        other => return Err(anyhow!("unsupported output sample format: {other:?}")),
-    };
-
+    let (stream, queue) = AudioQueue::open(&shared)?;
     AUDIO_STREAM.with(|cell| {
         cell.set(stream)
             .map_err(|_| anyhow!("audio stream already initialized"))
     })?;
 
-    log::info!(
-        "WASM audio host ready, channels={out_channels}, rate={out_sample_rate:?} (awaiting user gesture for stream.play)"
-    );
-
     // Real thread (Web Worker) via web_workers. blocking I/O, channel
     // sends, and thread::sleep all work correctly here.
     let thread_video_tx = video_tx.clone();
     web_workers::spawn(move || {
-        let result = run_command_loop(
-            &cmd_rx,
-            &sample_tx,
-            &flush_rx,
-            &shared,
-            out_channels,
-            out_sample_rate,
-            &thread_video_tx,
-        );
+        let result = run_command_loop(&cmd_rx, &queue, &shared, &thread_video_tx);
         if let Err(err) = result {
             set_error(shared.as_ref(), &err);
             web_sys::console::log_1(&format!("audio thread error: {err}").into());
@@ -755,62 +652,59 @@ fn audio_thread_wasm(
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::type_complexity)]
-fn create_cpal_stream(
-    shared: &Arc<Shared>,
-) -> Result<(cpal::Stream, Sender<f32>, Receiver<f32>, usize, u32)> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .context("no default output audio device")?;
+struct AudioQueue {
+    tx: SampleSender,
+    rx: SampleReceiver,
+    channels: usize,
+    rate: u32,
+}
 
-    let supported = device
-        .default_output_config()
-        .context("failed to query default output config")?;
+impl AudioQueue {
+    fn open(shared: &Shared) -> Result<(OutputStream, Self)> {
+        let device = OutputDevice::select(None, None)?;
+        let format = device.format();
+        let (tx, rx) = sample_queue(format.samples_for_seconds(4.0));
+        let stream = device.open_queue(
+            rx.clone(),
+            shared.gain.clone(),
+            shared.played_frames.clone(),
+            shared.is_playing.clone(),
+        )?;
+        shared
+            .output_sample_rate
+            .store(format.sample_rate, Ordering::Release);
+        let _ = shared.output_healthy.set(stream.health());
+        Ok((
+            stream,
+            Self {
+                tx,
+                rx,
+                rate: format.sample_rate,
+                channels: format.channels as usize,
+            },
+        ))
+    }
 
-    let sample_format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
-
-    let out_channels = config.channels as usize;
-    let out_sample_rate = config.sample_rate;
-
-    shared
-        .output_sample_rate
-        .store(out_sample_rate, Ordering::Release);
-
-    let queue_seconds = 4usize;
-    let queue_capacity = out_sample_rate as usize * out_channels * queue_seconds;
-    let (sample_tx, sample_rx) = bounded::<f32>(queue_capacity);
-    let flush_rx = sample_rx.clone();
-
-    let err_fn = |err| eprintln!("CPAL stream error: {err}");
-
-    let stream = match sample_format {
-        cpal::SampleFormat::F32 => device.build_output_stream(
-            config,
-            make_f32_callback(sample_rx, shared.clone(), out_channels),
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::I16 => device.build_output_stream(
-            config,
-            make_i16_callback(sample_rx, shared.clone(), out_channels),
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::U16 => device.build_output_stream(
-            config,
-            make_u16_callback(sample_rx, shared.clone(), out_channels),
-            err_fn,
-            None,
-        )?,
-        other => return Err(anyhow!("unsupported output sample format: {other:?}")),
-    };
-
-    stream.play().context("failed to start CPAL stream")?;
-
-    Ok((stream, sample_tx, flush_rx, out_channels, out_sample_rate))
+    fn enqueue(
+        &self,
+        mut samples: &[f32],
+        commands: &Receiver<Command>,
+        shared: &Arc<Shared>,
+        phase: &mut Option<SeekPhase>,
+    ) -> Option<CommandAction> {
+        while !samples.is_empty() {
+            let frames = self.tx.push_frames(samples, self.channels);
+            samples = &samples[frames * self.channels..];
+            if !samples.is_empty() {
+                resume_after_preroll_timeout(phase, shared);
+                match drain_commands(commands, shared) {
+                    CommandAction::Continue => thread::sleep(Duration::from_millis(2)),
+                    action => return Some(action),
+                }
+            }
+        }
+        None
+    }
 }
 
 fn lock_status(shared: &Shared) -> std::sync::MutexGuard<'_, PlayerSnapshot> {
@@ -827,11 +721,8 @@ fn set_error(shared: &Shared, err: &(impl std::fmt::Display + ?Sized)) {
 #[allow(clippy::too_many_arguments)]
 fn run_command_loop(
     cmd_rx: &Receiver<Command>,
-    sample_tx: &Sender<f32>,
-    flush_rx: &Receiver<f32>,
+    queue: &AudioQueue,
     shared: &Arc<Shared>,
-    out_channels: usize,
-    out_sample_rate: u32,
     video_tx: &crossbeam_channel::Sender<video::DecodedVideoFrame>,
 ) -> Result<()> {
     loop {
@@ -852,11 +743,8 @@ fn run_command_loop(
                     match decode_file_to_queue(
                         path,
                         cmd_rx,
-                        sample_tx,
-                        flush_rx,
+                        queue,
                         shared.clone(),
-                        out_channels,
-                        out_sample_rate,
                         video_tx,
                         pending_seek.take(),
                     ) {
@@ -879,17 +767,9 @@ fn run_command_loop(
                 CommandAction::Continue => {}
                 CommandAction::Seek(..) => {}
                 CommandAction::Load(path) => {
-                    if let Err(err) = decode_file_to_queue(
-                        path,
-                        cmd_rx,
-                        sample_tx,
-                        flush_rx,
-                        shared.clone(),
-                        out_channels,
-                        out_sample_rate,
-                        video_tx,
-                        None,
-                    ) {
+                    if let Err(err) =
+                        decode_file_to_queue(path, cmd_rx, queue, shared.clone(), video_tx, None)
+                    {
                         log::error!("decode error: {err:#}");
                         set_error(shared.as_ref(), &format!("{err:#}"));
                     }
@@ -901,119 +781,11 @@ fn run_command_loop(
     }
 }
 
-fn make_f32_callback(
-    rx: Receiver<f32>,
-    shared: Arc<Shared>,
-    channels: usize,
-) -> impl FnMut(&mut [f32], &cpal::OutputCallbackInfo) + Send + 'static {
-    move |data, _| {
-        let playing = shared.is_playing.load(Ordering::Acquire);
-        let volume = f32::from_bits(shared.volume_bits.load(Ordering::Acquire));
-
-        let mut consumed = 0usize;
-        if playing {
-            while consumed + channels <= data.len() && rx.len() >= channels {
-                for sample in data[consumed..consumed + channels].iter_mut() {
-                    *sample = rx.recv().unwrap() * volume;
-                }
-                consumed += channels;
-            }
-        }
-        for sample in data[consumed..].iter_mut() {
-            *sample = 0.0;
-        }
-
-        shared
-            .played_frames
-            .fetch_add((consumed / channels.max(1)) as u64, Ordering::AcqRel);
-    }
-}
-
-fn make_i16_callback(
-    rx: Receiver<f32>,
-    shared: Arc<Shared>,
-    channels: usize,
-) -> impl FnMut(&mut [i16], &cpal::OutputCallbackInfo) + Send + 'static {
-    move |data, _| {
-        let playing = shared.is_playing.load(Ordering::Acquire);
-        let volume = f32::from_bits(shared.volume_bits.load(Ordering::Acquire));
-
-        let mut consumed = 0usize;
-        if playing {
-            while consumed + channels <= data.len() && rx.len() >= channels {
-                for sample in data[consumed..consumed + channels].iter_mut() {
-                    let s = (rx.recv().unwrap() * volume).clamp(-1.0, 1.0);
-                    *sample = (s * i16::MAX as f32) as i16;
-                }
-                consumed += channels;
-            }
-        }
-        for sample in data[consumed..].iter_mut() {
-            *sample = 0;
-        }
-
-        shared
-            .played_frames
-            .fetch_add((consumed / channels.max(1)) as u64, Ordering::AcqRel);
-    }
-}
-
-fn make_u16_callback(
-    rx: Receiver<f32>,
-    shared: Arc<Shared>,
-    channels: usize,
-) -> impl FnMut(&mut [u16], &cpal::OutputCallbackInfo) + Send + 'static {
-    move |data, _| {
-        let playing = shared.is_playing.load(Ordering::Acquire);
-        let volume = f32::from_bits(shared.volume_bits.load(Ordering::Acquire));
-
-        let mut consumed = 0usize;
-        if playing {
-            while consumed + channels <= data.len() && rx.len() >= channels {
-                for sample in data[consumed..consumed + channels].iter_mut() {
-                    let s = (rx.recv().unwrap() * volume).clamp(-1.0, 1.0) * 0.5 + 0.5;
-                    *sample = (s * u16::MAX as f32) as u16;
-                }
-                consumed += channels;
-            }
-        }
-        for sample in data[consumed..].iter_mut() {
-            *sample = u16::MAX / 2;
-        }
-
-        shared
-            .played_frames
-            .fetch_add((consumed / channels.max(1)) as u64, Ordering::AcqRel);
-    }
-}
-
 enum DecodeOutcome {
     Idle,
     Seek(Duration, u64),
     Load(MediaSource),
     Shutdown,
-}
-
-#[derive(Clone, Copy)]
-enum VideoCodecKind {
-    H264 { nal_len_size: usize },
-    Hevc { nal_len_size: usize },
-    Av1,
-    Vp8,
-    Vp9,
-}
-
-impl VideoCodecKind {
-    /// Whether a demuxed packet is a random access point for this codec.
-    fn packet_is_sync(self, data: &[u8]) -> bool {
-        match self {
-            Self::H264 { nal_len_size } => h264_avcc_has_idr(data, nal_len_size),
-            Self::Hevc { nal_len_size } => hevc_hvcc_has_keyframe(data, nal_len_size),
-            Self::Av1 => av1_is_keyframe(data),
-            Self::Vp8 => vp8_is_keyframe(data),
-            Self::Vp9 => vp9_is_keyframe(data),
-        }
-    }
 }
 
 struct VideoDecodeState {
@@ -1097,6 +869,10 @@ fn resume_after_preroll_timeout(seek_phase: &mut Option<SeekPhase>, shared: &Sha
     {
         return;
     }
+    finish_preroll(seek_phase, shared);
+}
+
+fn finish_preroll(seek_phase: &mut Option<SeekPhase>, shared: &Shared) {
     let resume = shared.resume_intent.load(Ordering::Acquire);
     shared.is_playing.store(resume, Ordering::Release);
     let mut status = lock_status(shared);
@@ -1107,16 +883,6 @@ fn resume_after_preroll_timeout(seek_phase: &mut Option<SeekPhase>, shared: &Sha
     };
     *seek_phase = None;
 }
-
-fn packet_pts_us(packet: &SymphoniaPacket, tb: &TimeBase) -> i64 {
-    let time = tb.calc_time_saturating(packet.pts);
-    (time.as_secs_f64() * 1_000_000.0) as i64
-}
-
-use rediakit_bitstream::sync::{
-    av1_is_keyframe, h264_avcc_has_idr, hevc_hvcc_has_keyframe, hevc_hvcc_has_rasl,
-    vp8_is_keyframe, vp9_is_keyframe,
-};
 
 /// Publish the decoder's hardware-failure reason into the snapshot so the UI
 /// can show it instead of the failure only existing in logcat.
@@ -1374,14 +1140,14 @@ fn handle_video_packet(
 fn decode_file_to_queue(
     source: MediaSource,
     cmd_rx: &Receiver<Command>,
-    sample_tx: &Sender<f32>,
-    flush_rx: &Receiver<f32>,
+    queue: &AudioQueue,
     shared: Arc<Shared>,
-    out_channels: usize,
-    out_rate: u32,
     video_tx: &crossbeam_channel::Sender<video::DecodedVideoFrame>,
     initial_seek: Option<(Duration, u64)>,
 ) -> Result<DecodeOutcome> {
+    let out_channels = queue.channels;
+    let out_rate = queue.rate;
+    let flush_rx = &queue.rx;
     reset_audio_queue_and_clock(&shared, flush_rx);
     shared.load_serial.fetch_add(1, Ordering::Release);
     shared.video_frames_sent.store(0, Ordering::Release);
@@ -1404,18 +1170,11 @@ fn decode_file_to_queue(
         s.error = None;
     }
 
-    shared.resume_intent.store(true, Ordering::Release);
+    if initial_seek.is_none() {
+        shared.resume_intent.store(true, Ordering::Release);
+    }
 
-    let (mss, hint) = media_source_stream(source).context("failed to open media source")?;
-
-    let mut format = get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .context("unsupported or unreadable media container")?;
+    let mut format = open_media(source)?;
     {
         let mut meta = TrackMeta::default();
         if let Some(rev) = format.metadata().current() {
@@ -1432,46 +1191,23 @@ fn decode_file_to_queue(
     }
 
     // Audio track is optional. video-only files are valid.
-    let audio_track = format
-        .default_track(TrackType::Audio)
-        .or_else(|| format.first_track_known_codec(TrackType::Audio));
+    let audio_track = media::track(&*format, TrackType::Audio);
 
     let mut video_state: Option<VideoDecodeState> = None;
     let mut video_duration: Option<Duration> = None;
     'video_init: {
         let prefs =
             video::VideoDecoderPrefs::from_bits(shared.video_pref_bits.load(Ordering::Acquire));
-        let vtrack = format
-            .default_track(TrackType::Video)
-            .or_else(|| format.first_track_known_codec(TrackType::Video));
+        let vtrack = media::track(&*format, TrackType::Video);
         let Some(vtrack) = vtrack else {
             break 'video_init;
         };
         let Some(CodecParameters::Video(vp)) = &vtrack.codec_params else {
             break 'video_init;
         };
-        use symphonia::core::codecs::video::well_known::extra_data as ed_ids;
         let w = vp.width.unwrap_or(0) as u32;
         let h = vp.height.unwrap_or(0) as u32;
-        let wanted = match vp.codec {
-            c if c == video_codec_ids::CODEC_ID_HEVC => {
-                ed_ids::VIDEO_EXTRA_DATA_ID_HEVC_DECODER_CONFIG
-            }
-            c if c == video_codec_ids::CODEC_ID_AV1 => {
-                ed_ids::VIDEO_EXTRA_DATA_ID_AV1_DECODER_CONFIG
-            }
-            c if c == video_codec_ids::CODEC_ID_VP9 => {
-                ed_ids::VIDEO_EXTRA_DATA_ID_VP9_DECODER_CONFIG
-            }
-            _ => ed_ids::VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG,
-        };
-        let extradata = vp
-            .extra_data
-            .iter()
-            .find(|ed| ed.id == wanted)
-            .or_else(|| vp.extra_data.first())
-            .map(|ed| &ed.data[..])
-            .unwrap_or(&[]);
+        let extradata = media::decoder_config(vp);
         let (name, dec) = match vp.codec {
             c if c == video_codec_ids::CODEC_ID_H264 => {
                 match video::VideoDecoder::new_h264(w, h, extradata, prefs) {
@@ -1543,23 +1279,11 @@ fn decode_file_to_queue(
             s.video_fps = track_fps(vtrack);
             s.video_fallback = None;
         }
-        let nal_len_size = match vp.codec {
-            c if c == video_codec_ids::CODEC_ID_HEVC => {
-                video::parse_nal_length_size_hevc(extradata) as usize
-            }
-            _ => video::parse_nal_length_size(extradata) as usize,
-        };
         video_state = Some(VideoDecodeState {
             track_id: vtrack.id,
             decoder: dec,
             time_base: vtrack.time_base.unwrap_or_default(),
-            codec: match vp.codec {
-                c if c == video_codec_ids::CODEC_ID_H264 => VideoCodecKind::H264 { nal_len_size },
-                c if c == video_codec_ids::CODEC_ID_HEVC => VideoCodecKind::Hevc { nal_len_size },
-                c if c == video_codec_ids::CODEC_ID_VP8 => VideoCodecKind::Vp8,
-                c if c == video_codec_ids::CODEC_ID_VP9 => VideoCodecKind::Vp9,
-                _ => VideoCodecKind::Av1,
-            },
+            codec: VideoCodecKind::from_params(vp),
             need_keyframe: false,
             keyframe_wait: 0,
             stall_packets: 0,
@@ -1593,7 +1317,7 @@ fn decode_file_to_queue(
     let mut duration: Option<Duration> = None;
     let mut track_id = u32::MAX;
     let mut decoder: Option<Box<dyn AudioDecoder>> = None;
-    let mut resampler: Option<RubatoResampler> = None;
+    let mut resampler: Option<StreamResampler> = None;
     let mut audio_in_rate: Option<u32> = None;
     let mut audio_tb = TimeBase::default();
 
@@ -1663,31 +1387,25 @@ fn decode_file_to_queue(
         Some(SeekPhase::new(Duration::ZERO, out_rate, out_channels))
     };
 
-    // Push silence samples up to a target position (for video-only clock).
-    // Returns None when done, or Some(action) if a command interrupted.
+    let silence = vec![0.0; 1024 * out_channels];
     let push_silence_to = |target: Duration,
                            seek_base: Duration,
                            silence_pushed: &mut u64,
-                           seek_phase: &mut Option<SeekPhase>|
-     -> Option<CommandAction> {
-        let relative = target.saturating_sub(seek_base);
-        let target_samples =
-            (relative.as_secs_f64() * out_rate as f64) as u64 * out_channels as u64;
-        while *silence_pushed < target_samples {
-            match sample_tx.try_send(0.0f32) {
-                Ok(()) => {
-                    *silence_pushed += 1;
-                }
-                Err(TrySendError::Full(_)) => {
-                    resume_after_preroll_timeout(seek_phase, &shared);
-                    match drain_commands(cmd_rx, &shared) {
-                        CommandAction::Continue => {}
-                        other => return Some(other),
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(TrySendError::Disconnected(_)) => return Some(CommandAction::Shutdown),
+                           seek_phase: &mut Option<SeekPhase>| {
+        let speed = f32::from_bits(shared.playback_rate_bits.load(Ordering::Acquire));
+        let target_frames = (target.saturating_sub(seek_base).as_secs_f64() * out_rate as f64
+            / speed as f64) as u64;
+        while *silence_pushed < target_frames {
+            let frames = (target_frames - *silence_pushed).min(1024) as usize;
+            if let Some(action) = queue.enqueue(
+                &silence[..frames * out_channels],
+                cmd_rx,
+                &shared,
+                seek_phase,
+            ) {
+                return Some(action);
             }
+            *silence_pushed += frames as u64;
         }
         None
     };
@@ -1699,20 +1417,7 @@ fn decode_file_to_queue(
     let mut seek_base = initial_seek.map(|(t, _)| t).unwrap_or(Duration::ZERO);
     let mut max_video_pts = seek_base;
 
-    // Speed-change tracking: rebuild the resampler when the target rate changes
-    // so wall clock advances at `speed` relative to media time.
-    let mut last_speed_serial = shared.speed_serial.load(Ordering::Acquire);
-
     loop {
-        let ss = shared.speed_serial.load(Ordering::Acquire);
-        if ss != last_speed_serial {
-            last_speed_serial = ss;
-            if let (Some(in_rate), Some(r)) = (audio_in_rate, resampler.as_mut()) {
-                let speed = f32::from_bits(shared.playback_rate_bits.load(Ordering::Acquire));
-                *r = rebuild_resampler(in_rate, speed, out_rate, out_channels)?;
-            }
-        }
-
         macro_rules! seek_to {
             ($target:expr, $serial:expr) => {{
                 if let Some(vs) = &mut video_state {
@@ -1737,8 +1442,9 @@ fn decode_file_to_queue(
                     flush_rx,
                     out_rate,
                 );
-                if let Some(r) = &mut resampler {
-                    r.reset();
+                if let Some(rate) = audio_in_rate {
+                    let speed = f32::from_bits(shared.playback_rate_bits.load(Ordering::Acquire));
+                    resampler = Some(rebuild_resampler(rate, speed, out_rate, out_channels)?);
                 }
                 seek_phase = Some(SeekPhase::new($target, out_rate, out_channels));
                 silence_pushed = 0;
@@ -1766,24 +1472,21 @@ fn decode_file_to_queue(
             CommandAction::Seek(target, serial) => seek_to!(target, serial),
         }
 
-        let packet = match format.next_packet() {
+        let packet = match media::next_playback_packet(&mut *format) {
             Ok(Some(packet)) => packet,
             Ok(None) => {
                 // End of stream: flush remaining audio or push silence (video-only).
                 if has_audio {
                     if let Some(ref mut res) = resampler {
                         let flushed = res.flush()?;
-                        for mut sample in flushed {
-                            loop {
-                                match sample_tx.try_send(sample) {
-                                    Ok(()) => break,
-                                    Err(TrySendError::Full(s)) => {
-                                        sample = s;
-                                    }
-                                    Err(TrySendError::Disconnected(_)) => {
-                                        return Ok(DecodeOutcome::Shutdown);
-                                    }
-                                }
+                        if let Some(action) =
+                            queue.enqueue(&flushed, cmd_rx, &shared, &mut seek_phase)
+                        {
+                            match action {
+                                CommandAction::Load(path) => return Ok(DecodeOutcome::Load(path)),
+                                CommandAction::Seek(t, s) => return Ok(DecodeOutcome::Seek(t, s)),
+                                CommandAction::Shutdown => return Ok(DecodeOutcome::Shutdown),
+                                CommandAction::Continue => {}
                             }
                         }
                     }
@@ -1816,6 +1519,7 @@ fn decode_file_to_queue(
                                     }
                                     Err(TrySendError::Full(f)) => {
                                         fr = f;
+                                        resume_after_preroll_timeout(&mut seek_phase, &shared);
                                         match drain_commands(cmd_rx, &shared) {
                                             CommandAction::Continue => {}
                                             CommandAction::Load(p) => {
@@ -1836,96 +1540,12 @@ fn decode_file_to_queue(
                         }
                     }
                 }
-                if seek_phase.is_some() && shared.resume_intent.load(Ordering::Acquire) {
-                    seek_phase.take();
-                    shared.is_playing.store(true, Ordering::Release);
-                    let mut s = lock_status(&shared);
-                    s.state = PlaybackState::Playing;
+                if seek_phase.is_some() {
+                    finish_preroll(&mut seek_phase, &shared);
                 }
-                match wait_until_queue_drained(cmd_rx, &shared, flush_rx, video_tx) {
-                    DecodeOutcome::Seek(target, serial) => {
-                        return Ok(DecodeOutcome::Seek(target, serial));
-                    }
-                    other => return Ok(other),
-                }
-            }
-            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                if has_audio {
-                    if let Some(ref mut res) = resampler {
-                        let flushed = res.flush()?;
-                        for mut sample in flushed {
-                            loop {
-                                match sample_tx.try_send(sample) {
-                                    Ok(()) => break,
-                                    Err(TrySendError::Full(s)) => {
-                                        sample = s;
-                                    }
-                                    Err(TrySendError::Disconnected(_)) => {
-                                        return Ok(DecodeOutcome::Shutdown);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if let Some(dur) = duration {
-                    if let Some(action) =
-                        (push_silence_to)(dur, seek_base, &mut silence_pushed, &mut seek_phase)
-                    {
-                        match action {
-                            CommandAction::Load(p) => return Ok(DecodeOutcome::Load(p)),
-                            CommandAction::Seek(target, serial) => {
-                                return Ok(DecodeOutcome::Seek(target, serial));
-                            }
-                            CommandAction::Shutdown => return Ok(DecodeOutcome::Shutdown),
-                            CommandAction::Continue => {}
-                        }
-                    }
-                }
-                if let Some(vs) = video_state.as_mut() {
-                    let serial = shared.load_serial.load(Ordering::Acquire);
-                    if let Ok(frames) = vs.decoder.finish() {
-                        for mut fr in frames {
-                            fr.load_serial = serial;
-                            loop {
-                                match video_tx.try_send(fr) {
-                                    Ok(()) => {
-                                        shared.video_frames_sent.fetch_add(1, Ordering::Release);
-                                        break;
-                                    }
-                                    Err(TrySendError::Full(f)) => {
-                                        fr = f;
-                                        match drain_commands(cmd_rx, &shared) {
-                                            CommandAction::Continue => {}
-                                            CommandAction::Load(p) => {
-                                                return Ok(DecodeOutcome::Load(p));
-                                            }
-                                            CommandAction::Seek(t, s) => {
-                                                return Ok(DecodeOutcome::Seek(t, s));
-                                            }
-                                            CommandAction::Shutdown => {
-                                                return Ok(DecodeOutcome::Shutdown);
-                                            }
-                                        }
-                                        thread::sleep(Duration::from_millis(2));
-                                    }
-                                    Err(TrySendError::Disconnected(_)) => break,
-                                }
-                            }
-                        }
-                    }
-                }
-                if seek_phase.is_some() && shared.resume_intent.load(Ordering::Acquire) {
-                    seek_phase.take();
-                    shared.is_playing.store(true, Ordering::Release);
-                    let mut s = lock_status(&shared);
-                    s.state = PlaybackState::Playing;
-                }
-                match wait_until_queue_drained(cmd_rx, &shared, flush_rx, video_tx) {
-                    DecodeOutcome::Seek(target, serial) => {
-                        return Ok(DecodeOutcome::Seek(target, serial));
-                    }
-                    other => return Ok(other),
-                }
+                return Ok(wait_until_queue_drained(
+                    cmd_rx, &shared, flush_rx, video_tx,
+                ));
             }
             Err(SymphoniaError::IoError(_)) => {
                 // Real I/O error, not end-of-stream.
@@ -1939,9 +1559,7 @@ fn decode_file_to_queue(
                 if has_audio {
                     // Chained container (e.g. concatenated OGG streams).
                     // Re-select the audio track and recreate the decoder.
-                    let track = format
-                        .default_track(TrackType::Audio)
-                        .or_else(|| format.first_track_known_codec(TrackType::Audio))
+                    let track = media::track(&*format, TrackType::Audio)
                         .context("no supported audio track after reset")?;
                     track_id = track.id;
                     audio_tb = track.time_base.unwrap_or_default();
@@ -2011,17 +1629,20 @@ fn decode_file_to_queue(
                     // pile up unread, the preroll gate never sees them, and
                     // playback waits out its timeout. Collect frames here, at
                     // the point we would otherwise be blocked.
-                    while video_only
-                        && seek_phase.is_some()
+                    while seek_phase.is_some()
+                        && !video_preroll_ok(&shared)
                         && lock_status(&shared).state == PlaybackState::Buffering
-                        && sample_tx.len()
+                        && queue.tx.len()
                             >= (out_rate as usize * out_channels * PREROLL_MS as usize) / 1000
                     {
                         let serial = shared.load_serial.load(Ordering::Acquire);
                         let min_pts = seek_phase.as_ref().map(|p| p.target);
                         let clock = seek_base
-                            + Duration::from_micros(
-                                silence_pushed / (out_rate as u64 * out_channels as u64).max(1),
+                            + Duration::from_secs_f64(
+                                silence_pushed as f64 / out_rate as f64
+                                    * f32::from_bits(
+                                        shared.playback_rate_bits.load(Ordering::Acquire),
+                                    ) as f64,
                             );
                         for frame in vs.decoder.drain_frames(clock, serial) {
                             if let Some(min) = min_pts {
@@ -2064,24 +1685,14 @@ fn decode_file_to_queue(
                         let min_samples =
                             (out_rate as usize * out_channels * PREROLL_MS as usize) / 1000;
                         let video_ok = video_preroll_ok(&shared);
-                        let audio_ok = sample_tx.len() >= min_samples;
+                        let audio_ok = queue.tx.len() >= min_samples;
                         // Starting before the demuxer reaches the target would advance the
                         // injected-silence clock past the frames the decoder has produced, and
                         // the sink would race through the rest of the section to catch up.
                         let timed_out = phase.started.elapsed() > Duration::from_secs(5)
                             && max_video_pts >= phase.target;
                         if (audio_ok && video_ok) || timed_out {
-                            let resume = shared.resume_intent.load(Ordering::Acquire);
-                            shared.is_playing.store(resume, Ordering::Release);
-                            {
-                                let mut s = lock_status(&shared);
-                                s.state = if resume {
-                                    PlaybackState::Playing
-                                } else {
-                                    PlaybackState::Paused
-                                };
-                            }
-                            seek_phase = None;
+                            finish_preroll(&mut seek_phase, &shared);
                         }
                     }
                 }
@@ -2118,100 +1729,43 @@ fn decode_file_to_queue(
         };
 
         let spec = decoded.spec();
+        if audio_in_rate != Some(spec.rate()) {
+            let speed = f32::from_bits(shared.playback_rate_bits.load(Ordering::Acquire));
+            *res = rebuild_resampler(spec.rate(), speed, out_rate, out_channels)?;
+            audio_in_rate = Some(spec.rate());
+        }
         let in_channels = spec.channels().count().max(1);
         let mut f32_samples = vec![0.0; decoded.samples_interleaved()];
         decoded.copy_to_slice_interleaved(&mut f32_samples);
 
-        let converted = res.process(&f32_samples, in_channels)?;
-
-        let mut push: &[f32] = &converted;
-
-        if let Some(phase) = &mut seek_phase {
-            if !phase.audio_reached {
-                let pkt_start = {
-                    let t = audio_tb.calc_time_saturating(packet.pts);
-                    Duration::from_secs_f64(t.as_secs_f64().max(0.0))
-                };
-                let out_frames = converted.len() / out_channels;
-                let pkt_dur = Duration::from_secs_f64(out_frames as f64 / out_rate as f64);
-
-                if pkt_start + pkt_dur <= phase.target {
-                    push = &[];
-                } else {
-                    let lead = phase.target.saturating_sub(pkt_start);
-                    let skip_frames = (lead.as_secs_f64() * out_rate as f64) as usize;
-                    let skip = (skip_frames * out_channels).min(converted.len());
-                    push = &converted[skip..];
-                    phase.audio_reached = true;
+        let mut input = f32_samples.as_slice();
+        if let Some(phase) = &mut seek_phase
+            && !phase.audio_reached
+        {
+            let start = audio_tb.calc_time_saturating(packet.pts).as_secs_f64();
+            let skip = ((phase.target.as_secs_f64() - start).max(0.0) * spec.rate() as f64).round()
+                as usize;
+            if skip >= input.len() / in_channels {
+                continue;
+            }
+            input = &input[skip * in_channels..];
+            phase.audio_reached = true;
+        }
+        let converted = res.process(input, in_channels)?;
+        if let Some(action) = queue.enqueue(&converted, cmd_rx, &shared, &mut seek_phase) {
+            match action {
+                CommandAction::Continue => {}
+                CommandAction::Load(path) => return Ok(DecodeOutcome::Load(path)),
+                CommandAction::Shutdown => return Ok(DecodeOutcome::Shutdown),
+                CommandAction::Seek(target, serial) => {
+                    seek_to!(target, serial);
+                    continue;
                 }
             }
         }
 
-        for mut sample in push.iter().copied() {
-            loop {
-                match sample_tx.try_send(sample) {
-                    Ok(()) => break,
-                    Err(TrySendError::Full(s)) => {
-                        sample = s;
-
-                        // The preroll gate below only runs after a successful
-                        // send, but a *full* queue is exactly what a pending
-                        // video preroll produces: nothing drains while paused,
-                        // so the gate is never reached again. Honour the
-                        // preroll timeout here too — otherwise playback hangs
-                        // in Buffering forever and the demuxer can never reach
-                        // the next video keyframe that preroll is waiting on.
-                        resume_after_preroll_timeout(&mut seek_phase, &shared);
-
-                        match drain_commands(cmd_rx, &shared) {
-                            CommandAction::Continue => {}
-                            CommandAction::Load(path) => return Ok(DecodeOutcome::Load(path)),
-                            CommandAction::Shutdown => return Ok(DecodeOutcome::Shutdown),
-                            CommandAction::Seek(target, serial) => {
-                                if let Some(vs) = &mut video_state {
-                                    vs.decoder.reset();
-                                    vs.need_keyframe = true;
-                                }
-                                shared.video_frames_sent.store(0, Ordering::Release);
-                                let seek_track_id = video_state
-                                    .as_ref()
-                                    .map(|vs| vs.track_id)
-                                    .or((track_id != u32::MAX).then_some(track_id));
-                                let video_sync =
-                                    video_state.as_ref().map(|vs| (vs.codec, vs.time_base));
-                                perform_seek(
-                                    &mut *format,
-                                    &mut decoder,
-                                    seek_track_id,
-                                    video_sync,
-                                    target,
-                                    serial,
-                                    duration,
-                                    &shared,
-                                    flush_rx,
-                                    out_rate,
-                                );
-                                if let Some(r) = &mut resampler {
-                                    r.reset();
-                                }
-                                seek_phase = Some(SeekPhase::new(target, out_rate, out_channels));
-                                silence_pushed = 0;
-                                max_video_pts = target;
-                                seek_base = target;
-                                break;
-                            }
-                        }
-
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(TrySendError::Disconnected(_)) => return Ok(DecodeOutcome::Shutdown),
-                }
-            }
-        }
-
-        // Preroll gate (checked after every audio packet)
         if let Some(phase) = &seek_phase {
-            let audio_ok = phase.audio_reached && sample_tx.len() >= phase.min_samples;
+            let audio_ok = phase.audio_reached && queue.tx.len() >= phase.min_samples;
             let video_ok = video_preroll_ok(&shared);
             let can_resume = if shared.has_video.load(Ordering::Acquire) {
                 audio_ok && video_ok
@@ -2224,178 +1778,13 @@ fn decode_file_to_queue(
             // already at the target, and the output races (or plays the wrong audio) to
             // catch up. The EOF paths end preroll for tracks that never get there.
             if can_resume || (timed_out && phase.audio_reached) {
-                let resume = shared.resume_intent.load(Ordering::Acquire);
-                shared.is_playing.store(resume, Ordering::Release);
-                {
-                    let mut s = lock_status(&shared);
-                    s.state = if resume {
-                        PlaybackState::Playing
-                    } else {
-                        PlaybackState::Paused
-                    };
-                }
-                seek_phase = None;
+                finish_preroll(&mut seek_phase, &shared);
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Seeks the container and leaves the demuxer sitting on a sync sample at or
-/// before `target`.
-///
-/// `SeekMode::Coarse` lets a reader with a sync sample index (ISO MP4 `stss`)
-/// land on the preceding random access point directly. Readers without one
-/// seek to the nearest sample instead, usually a P- or B-picture, which a
-/// video decoder cannot start from. A stream that only has one sync sample, at
-/// its head, never supplies another: every packet after that seek is discarded,
-/// no frame is ever decoded again, and playback continues as audio only.
-///
-/// So when the coarse landing is not a sync sample, the target is scanned for
-/// the last sync sample at or before it. The search runs forward in growing
-/// windows. Probing one packet per window and always backing off from the
-/// landing used to step over every keyframe and end at the head of the file,
-/// making each seek decode everything from the start.
-fn seek_to_sync_sample(
-    format: &mut dyn symphonia::core::formats::FormatReader,
-    track_id: u32,
-    time_base: TimeBase,
-    codec: VideoCodecKind,
-    target: Time,
-) -> Result<(), symphonia::core::errors::Error> {
-    const MAX_WINDOWS: u32 = 8;
-    const FIRST_WINDOW_SECS: f64 = 1.0;
-
-    format.seek(
-        SeekMode::Coarse,
-        SeekTo::Time {
-            time: target,
-            track_id: Some(track_id),
-        },
-    )?;
-
-    // Read up to the first packet of the video track, then undo the read.
-    let Some((landing_time, is_sync)) = next_video_packet(format, track_id, codec, time_base)?
-    else {
-        // Nothing left to read: the caller finds out on its next packet.
-        return Ok(());
-    };
-
-    if is_sync {
-        // The probe consumed the landing packet. A coarse seek from the sync
-        // sample's own timestamp lands on that same sample again.
-        format.seek(
-            SeekMode::Coarse,
-            SeekTo::Time {
-                time: landing_time,
-                track_id: Some(track_id),
-            },
-        )?;
-        return Ok(());
-    }
-
-    let mut probe = landing_time;
-    let mut window = FIRST_WINDOW_SECS;
-    for _ in 0..MAX_WINDOWS {
-        let back = probe.as_secs_f64() - window;
-        let start = if back <= 0.0 {
-            Time::ZERO
-        } else {
-            Time::try_from_secs_f64(back).unwrap_or(Time::ZERO)
-        };
-        format.seek(
-            SeekMode::Accurate,
-            SeekTo::Time {
-                time: start,
-                track_id: Some(track_id),
-            },
-        )?;
-
-        if let Some(sync_time) = scan_sync_sample(format, track_id, codec, time_base, target)? {
-            format.seek(
-                SeekMode::Coarse,
-                SeekTo::Time {
-                    time: sync_time,
-                    track_id: Some(track_id),
-                },
-            )?;
-            return Ok(());
-        }
-
-        if start == Time::ZERO {
-            break;
-        }
-        probe = start;
-        window *= 2.0;
-    }
-
-    log::warn!("no sync sample at or before the seek target; video may not resume");
-    Ok(())
-}
-
-fn next_video_packet(
-    format: &mut dyn symphonia::core::formats::FormatReader,
-    track_id: u32,
-    codec: VideoCodecKind,
-    time_base: TimeBase,
-) -> Result<Option<(Time, bool)>, symphonia::core::errors::Error> {
-    loop {
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if packet.track_id != track_id {
-            continue;
-        }
-        let Some(time) = time_base.calc_time(packet.pts) else {
-            log::warn!(
-                "video packet PTS {:?} is not a usable seek time",
-                packet.pts
-            );
-            continue;
-        };
-        return Ok(Some((time, codec.packet_is_sync(&packet.data))));
-    }
-}
-
-/// Scans forward from the demuxer's current position for the last sync sample
-/// at or before `target`. Stops at the first sync sample past the target, or
-/// after a short grace period, because decode order can put a few frames
-/// behind the target after a packet past it.
-fn scan_sync_sample(
-    format: &mut dyn symphonia::core::formats::FormatReader,
-    track_id: u32,
-    codec: VideoCodecKind,
-    time_base: TimeBase,
-    target: Time,
-) -> Result<Option<Time>, symphonia::core::errors::Error> {
-    let grace = target.as_secs_f64() + 2.0;
-    let mut last = None;
-    loop {
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => return Ok(last),
-            Err(e) => return Err(e),
-        };
-        if packet.track_id != track_id {
-            continue;
-        }
-        let Some(time) = time_base.calc_time(packet.pts) else {
-            continue;
-        };
-        if codec.packet_is_sync(&packet.data) {
-            if time <= target {
-                last = Some(time);
-            } else {
-                return Ok(last);
-            }
-        } else if time.as_secs_f64() > grace {
-            return Ok(last);
-        }
-    }
-}
-
 fn perform_seek(
     format: &mut dyn symphonia::core::formats::FormatReader,
     decoder: &mut Option<Box<dyn AudioDecoder>>,
@@ -2405,7 +1794,7 @@ fn perform_seek(
     serial: u64,
     duration: Option<Duration>,
     shared: &Arc<Shared>,
-    flush_rx: &Receiver<f32>,
+    flush_rx: &SampleReceiver,
     out_rate: u32,
 ) {
     let clamped = match duration {
@@ -2434,15 +1823,7 @@ fn perform_seek(
         (Some((codec, time_base)), Some(track_id)) => {
             seek_to_sync_sample(format, track_id, time_base, codec, time)
         }
-        _ => format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time,
-                    track_id: seek_track_id,
-                },
-            )
-            .map(|_| ()),
+        _ => media::seek(format, seek_track_id, time, SeekMode::Accurate),
     };
 
     match seek {
@@ -2476,6 +1857,14 @@ enum CommandAction {
 }
 
 fn drain_commands(cmd_rx: &Receiver<Command>, shared: &Arc<Shared>) -> CommandAction {
+    if shared
+        .output_healthy
+        .get()
+        .is_some_and(|h| !h.load(Ordering::Acquire))
+    {
+        set_error(shared, "audio output unavailable");
+        return CommandAction::Shutdown;
+    }
     while let Ok(cmd) = cmd_rx.try_recv() {
         match apply_command(cmd, shared) {
             CommandAction::Continue => {}
@@ -2491,6 +1880,7 @@ fn apply_command(cmd: Command, shared: &Arc<Shared>) -> CommandAction {
         Command::Seek(pos, serial) => CommandAction::Seek(pos, serial),
 
         Command::Play => {
+            shared.resume_intent.store(true, Ordering::Release);
             let mut s = lock_status(shared);
             match s.state {
                 PlaybackState::Paused => {
@@ -2514,6 +1904,7 @@ fn apply_command(cmd: Command, shared: &Arc<Shared>) -> CommandAction {
         }
 
         Command::Pause => {
+            shared.resume_intent.store(false, Ordering::Release);
             shared.is_playing.store(false, Ordering::Release);
             let mut s = lock_status(shared);
             match s.state {
@@ -2539,10 +1930,12 @@ fn apply_command(cmd: Command, shared: &Arc<Shared>) -> CommandAction {
                     return CommandAction::Continue;
                 }
                 PlaybackState::Playing => {
+                    shared.resume_intent.store(false, Ordering::Release);
                     shared.is_playing.store(false, Ordering::Release);
                     s.state = PlaybackState::Paused;
                 }
                 PlaybackState::Paused => {
+                    shared.resume_intent.store(true, Ordering::Release);
                     shared.is_playing.store(true, Ordering::Release);
                     s.state = PlaybackState::Playing;
                 }
@@ -2560,7 +1953,7 @@ fn apply_command(cmd: Command, shared: &Arc<Shared>) -> CommandAction {
                 .unmute_volume_bits
                 .store(v.to_bits(), Ordering::Release);
             if !shared.muted.load(Ordering::Acquire) {
-                shared.volume_bits.store(v.to_bits(), Ordering::Release);
+                shared.gain.set(v);
             }
             let mut s = lock_status(shared);
             s.volume = v;
@@ -2570,12 +1963,10 @@ fn apply_command(cmd: Command, shared: &Arc<Shared>) -> CommandAction {
         Command::SetMuted(m) => {
             shared.muted.store(m, Ordering::Release);
             if m {
-                shared
-                    .volume_bits
-                    .store(0.0f32.to_bits(), Ordering::Release);
+                shared.gain.set(0.0);
             } else {
                 let v = shared.unmute_volume_bits.load(Ordering::Acquire);
-                shared.volume_bits.store(v, Ordering::Release);
+                shared.gain.set(f32::from_bits(v));
             }
             let mut s = lock_status(shared);
             s.muted = m;
@@ -2586,21 +1977,13 @@ fn apply_command(cmd: Command, shared: &Arc<Shared>) -> CommandAction {
             let m = !shared.muted.load(Ordering::Acquire);
             shared.muted.store(m, Ordering::Release);
             if m {
-                shared
-                    .volume_bits
-                    .store(0.0f32.to_bits(), Ordering::Release);
+                shared.gain.set(0.0);
             } else {
                 let v = shared.unmute_volume_bits.load(Ordering::Acquire);
-                shared.volume_bits.store(v, Ordering::Release);
+                shared.gain.set(f32::from_bits(v));
             }
             let mut s = lock_status(shared);
             s.muted = m;
-            CommandAction::Continue
-        }
-
-        Command::SetSpeed(s) => {
-            let mut st = lock_status(shared);
-            st.playback_rate = s.clamp(0.25, 4.0);
             CommandAction::Continue
         }
 
@@ -2615,21 +1998,16 @@ fn apply_command(cmd: Command, shared: &Arc<Shared>) -> CommandAction {
     }
 }
 
-fn flush_audio_queue(rx: &Receiver<f32>) {
-    while rx.try_recv().is_ok() {}
-}
-
-fn reset_audio_queue_and_clock(shared: &Shared, flush_rx: &Receiver<f32>) {
+fn reset_audio_queue_and_clock(shared: &Shared, flush_rx: &SampleReceiver) {
     shared.is_playing.store(false, Ordering::Release);
-    flush_audio_queue(flush_rx);
-    shared.played_frames.store(0, Ordering::Release);
+    flush_rx.clear(&shared.played_frames);
     shared.base_media_frames.store(0, Ordering::Release);
 }
 
 fn wait_until_queue_drained(
     cmd_rx: &Receiver<Command>,
     shared: &Arc<Shared>,
-    flush_rx: &Receiver<f32>,
+    flush_rx: &SampleReceiver,
     video_tx: &crossbeam_channel::Sender<video::DecodedVideoFrame>,
 ) -> DecodeOutcome {
     loop {
@@ -2669,175 +2047,10 @@ fn rebuild_resampler(
     speed: f32,
     out_rate: u32,
     out_channels: usize,
-) -> anyhow::Result<RubatoResampler> {
+) -> anyhow::Result<StreamResampler> {
     let speed = speed.clamp(0.25, 4.0);
     let target = ((out_rate as f64) / speed as f64).round().max(8000.0) as u32;
-    RubatoResampler::new(in_rate, target, out_channels)
-}
-
-struct RubatoResampler {
-    inner: Fft<f32>,
-    channels: usize,
-    input_frames_needed: usize,
-    input_buf: Vec<f32>,
-    input_pos: usize,
-    output_buf: Vec<f32>,
-    output_capacity: usize,
-}
-
-impl RubatoResampler {
-    fn new(in_rate: u32, out_rate: u32, out_channels: usize) -> anyhow::Result<Self> {
-        let channels = out_channels.max(1);
-        let chunk_size = 512.min(in_rate.max(out_rate) as usize / 10).max(64);
-
-        let inner = Fft::<f32>::new(
-            in_rate as usize,
-            out_rate as usize,
-            chunk_size,
-            channels,
-            FixedSync::Input,
-        )
-        .context("failed to create FFT resampler")?;
-
-        let input_frames_needed = inner.input_frames_next();
-        let output_capacity = inner.output_frames_max();
-
-        Ok(Self {
-            inner,
-            channels,
-            input_frames_needed,
-            input_buf: vec![0.0; input_frames_needed * channels],
-            input_pos: 0,
-            output_buf: vec![0.0; output_capacity * channels],
-            output_capacity,
-        })
-    }
-
-    fn process(&mut self, input: &[f32], in_channels: usize) -> anyhow::Result<Vec<f32>> {
-        let in_channels = in_channels.max(1);
-        let out_channels = self.channels;
-        let in_frames = input.len() / in_channels;
-        if in_frames == 0 {
-            return Ok(Vec::new());
-        }
-
-        let new_pos = self.input_pos + in_frames;
-        let needed = new_pos * out_channels;
-        if needed > self.input_buf.len() {
-            self.input_buf.resize(needed, 0.0);
-        }
-        for frame in 0..in_frames {
-            let pos = (self.input_pos + frame) * out_channels;
-            for ch in 0..out_channels {
-                self.input_buf[pos + ch] =
-                    read_mapped_sample(input, frame, ch, in_channels, out_channels);
-            }
-        }
-        self.input_pos = new_pos;
-
-        let mut output = Vec::new();
-        while self.input_pos >= self.input_frames_needed {
-            let total = self.input_frames_needed * out_channels;
-
-            let input_adapter = InterleavedSlice::new(
-                &self.input_buf[..total],
-                out_channels,
-                self.input_frames_needed,
-            )
-            .context("resampler input adapter")?;
-
-            let cap = self.output_capacity * out_channels;
-            let mut output_adapter = InterleavedSlice::new_mut(
-                &mut self.output_buf[..cap],
-                out_channels,
-                self.output_capacity,
-            )
-            .context("resampler output adapter")?;
-
-            let (_, written) = self
-                .inner
-                .process_into_buffer(&input_adapter, &mut output_adapter, None)
-                .context("resampling failed")?;
-
-            output.extend_from_slice(&self.output_buf[..written * out_channels]);
-
-            // Shift remaining buffered data to front.
-            let consumed = self.input_frames_needed;
-            let remaining = self.input_pos - consumed;
-            if remaining > 0 {
-                self.input_buf.copy_within(consumed * out_channels.., 0);
-            }
-            self.input_pos = remaining;
-        }
-
-        Ok(output)
-    }
-
-    fn flush(&mut self) -> anyhow::Result<Vec<f32>> {
-        if self.input_pos == 0 {
-            return Ok(Vec::new());
-        }
-
-        let out_channels = self.channels;
-        let total = self.input_frames_needed * out_channels;
-
-        // Zero unused portion of input buffer.
-        let used = self.input_pos * out_channels;
-        self.input_buf[used..total].fill(0.0);
-
-        let input_adapter = InterleavedSlice::new(
-            &self.input_buf[..total],
-            out_channels,
-            self.input_frames_needed,
-        )
-        .context("flush input adapter")?;
-
-        let cap = self.output_capacity * out_channels;
-        let mut output_adapter = InterleavedSlice::new_mut(
-            &mut self.output_buf[..cap],
-            out_channels,
-            self.output_capacity,
-        )
-        .context("flush output adapter")?;
-
-        let indexing = rubato::Indexing::new().partial_len(self.input_pos);
-        let (_, written) = self
-            .inner
-            .process_into_buffer(&input_adapter, &mut output_adapter, Some(&indexing))
-            .context("resampling failed on flush")?;
-
-        self.input_pos = 0;
-
-        Ok(self.output_buf[..written * out_channels].to_vec())
-    }
-
-    fn reset(&mut self) {
-        self.input_pos = 0;
-        self.inner.reset();
-    }
-}
-
-fn read_mapped_sample(
-    input: &[f32],
-    frame: usize,
-    out_ch: usize,
-    in_channels: usize,
-    out_channels: usize,
-) -> f32 {
-    let base = frame * in_channels;
-
-    if out_channels == 1 && in_channels > 1 {
-        let mut sum = 0.0;
-        for ch in 0..in_channels {
-            sum += input.get(base + ch).copied().unwrap_or(0.0);
-        }
-        sum / in_channels as f32
-    } else if in_channels == 1 {
-        input.get(base).copied().unwrap_or(0.0)
-    } else {
-        let ch = out_ch.min(in_channels - 1);
-        input.get(base + ch).copied().unwrap_or(0.0)
-    }
+    Ok(StreamResampler::new(in_rate, target, out_channels)?)
 }
 
 #[cfg(test)]
@@ -2852,42 +2065,16 @@ mod tests {
         TimeBase,
         VideoCodecKind,
     ) {
-        let file = std::fs::File::open(path).unwrap();
-        let mss = MediaSourceStream::new(
-            Box::new(file),
-            MediaSourceStreamOptions {
-                ..Default::default()
-            },
-        );
-        let format = get_probe()
-            .probe(
-                &Hint::new(),
-                mss,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .unwrap();
+        let format = open_media(path.into()).unwrap();
         let track = format
             .tracks()
             .iter()
             .find(|t| matches!(&t.codec_params, Some(CodecParameters::Video(_))))
             .cloned()
             .unwrap();
-        let extradata = match &track.codec_params {
-            Some(CodecParameters::Video(vp)) => vp
-                .extra_data
-                .first()
-                .map(|e| e.data.to_vec())
-                .unwrap_or_default(),
-            _ => unreachable!(),
-        };
-        let nal_len_size = video::parse_nal_length_size(&extradata) as usize;
-        (
-            format,
-            track.id,
-            track.time_base.unwrap(),
-            VideoCodecKind::H264 { nal_len_size },
-        )
+        let codec =
+            VideoCodecKind::from_params(track.codec_params.as_ref().unwrap().video().unwrap());
+        (format, track.id, track.time_base.unwrap(), codec)
     }
 
     /// Seeking must leave the demuxer on something a decoder can start from.
