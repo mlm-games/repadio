@@ -175,6 +175,7 @@ enum Command {
     SetVolume(f32),
     SetMuted(bool),
     ToggleMute,
+    SetSpeed(f32),
     SetVideoPrefs(video::VideoDecoderPrefs),
     Shutdown,
 }
@@ -234,6 +235,8 @@ struct Shared {
     muted: AtomicBool,
     /// Playback rate in (0.25 ..= 4.0), 1.0 = normal.
     playback_rate_bits: AtomicU32,
+    /// Bumped on every `set_speed` so the decode loop rebuilds the resampler.
+    speed_serial: AtomicU64,
     /// Incremented on every `decode_file_to_queue` call to signal a new
     /// file load. VideoSink uses this to distinguish new-file from seek.
     load_serial: AtomicU64,
@@ -278,6 +281,7 @@ impl AudioPlayer {
             unmute_volume_bits: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
             playback_rate_bits: AtomicU32::new(1.0f32.to_bits()),
+            speed_serial: AtomicU64::new(0),
             load_serial: AtomicU64::new(0),
             seek_serial: AtomicU64::new(0),
             resume_intent: AtomicBool::new(true),
@@ -424,21 +428,12 @@ impl AudioPlayer {
         shared
             .playback_rate_bits
             .store(s.to_bits(), Ordering::Release);
-        let state = {
+        shared.speed_serial.fetch_add(1, Ordering::Release);
+        {
             let mut st = lock_status(shared);
             st.playback_rate = s;
-            st.state
-        };
-        if matches!(
-            state,
-            PlaybackState::Playing
-                | PlaybackState::Paused
-                | PlaybackState::Buffering
-                | PlaybackState::Loading
-        ) {
-            self.seek(self.position())?;
         }
-        Ok(())
+        self.send(Command::SetSpeed(s))
     }
     pub fn playback_rate(&self) -> f32 {
         f32::from_bits(self.inner.shared.playback_rate_bits.load(Ordering::Acquire))
@@ -1367,7 +1362,7 @@ fn decode_file_to_queue(
             .map(|vs| vs.track_id)
             .or((track_id != u32::MAX).then_some(track_id));
         let video_sync = video_state.as_ref().map(|vs| (vs.codec, vs.time_base));
-        perform_seek(
+        let target = perform_seek(
             &mut *format,
             &mut decoder,
             seek_track_id,
@@ -1417,7 +1412,20 @@ fn decode_file_to_queue(
     let mut seek_base = initial_seek.map(|(t, _)| t).unwrap_or(Duration::ZERO);
     let mut max_video_pts = seek_base;
 
+    // Speed-change tracking: rebuild the resampler when the target rate changes
+    // so wall clock advances at `speed` relative to media time.
+    let mut last_speed_serial = shared.speed_serial.load(Ordering::Acquire);
+
     loop {
+        let serial = shared.speed_serial.load(Ordering::Acquire);
+        if serial != last_speed_serial {
+            last_speed_serial = serial;
+            if let (Some(in_rate), Some(resampler)) = (audio_in_rate, resampler.as_mut()) {
+                let speed = f32::from_bits(shared.playback_rate_bits.load(Ordering::Acquire));
+                *resampler = rebuild_resampler(in_rate, speed, out_rate, out_channels)?;
+            }
+        }
+
         macro_rules! seek_to {
             ($target:expr, $serial:expr) => {{
                 if let Some(vs) = &mut video_state {
@@ -1430,7 +1438,7 @@ fn decode_file_to_queue(
                     .map(|vs| vs.track_id)
                     .or((track_id != u32::MAX).then_some(track_id));
                 let video_sync = video_state.as_ref().map(|vs| (vs.codec, vs.time_base));
-                perform_seek(
+                let target = perform_seek(
                     &mut *format,
                     &mut decoder,
                     seek_track_id,
@@ -1446,10 +1454,10 @@ fn decode_file_to_queue(
                     let speed = f32::from_bits(shared.playback_rate_bits.load(Ordering::Acquire));
                     resampler = Some(rebuild_resampler(rate, speed, out_rate, out_channels)?);
                 }
-                seek_phase = Some(SeekPhase::new($target, out_rate, out_channels));
+                seek_phase = Some(SeekPhase::new(target, out_rate, out_channels));
                 silence_pushed = 0;
-                max_video_pts = $target;
-                seek_base = $target;
+                max_video_pts = target;
+                seek_base = target;
             }};
         }
 
@@ -1796,28 +1804,12 @@ fn perform_seek(
     shared: &Arc<Shared>,
     flush_rx: &SampleReceiver,
     out_rate: u32,
-) {
+) -> Duration {
     let clamped = match duration {
         Some(d) if target > d => d,
         _ => target,
     };
     let time = Time::try_from_secs_f64(clamped.as_secs_f64()).unwrap_or(Time::ZERO);
-
-    // A single user seek runs `perform_seek` twice: the command handler seeks
-    // and returns `DecodeOutcome::Seek`, then the fresh decode thread re-seeks
-    // to the same target on startup. The first pass clears `is_playing` via
-    // `reset_audio_queue_and_clock`, so recording the intent unconditionally
-    // would let the second pass read that cleared flag and record the seek as
-    // "was paused" — the preroll gate then resumes into `Paused` and playback
-    // never restarts. Keep an intent already recorded for an in-flight seek,
-    // which also preserves an explicit pause the user made while buffering.
-    if {
-        let s = lock_status(shared);
-        s.state != PlaybackState::Buffering
-    } {
-        let was_playing = shared.is_playing.load(Ordering::Acquire);
-        shared.resume_intent.store(was_playing, Ordering::Release);
-    }
 
     let seek = match (video_sync, seek_track_id) {
         (Some((codec, time_base)), Some(track_id)) => {
@@ -1847,6 +1839,7 @@ fn perform_seek(
             s.error = Some(format!("seek failed: {err}"));
         }
     }
+    clamped
 }
 
 enum CommandAction {
@@ -1984,6 +1977,12 @@ fn apply_command(cmd: Command, shared: &Arc<Shared>) -> CommandAction {
             }
             let mut s = lock_status(shared);
             s.muted = m;
+            CommandAction::Continue
+        }
+
+        Command::SetSpeed(s) => {
+            let mut st = lock_status(shared);
+            st.playback_rate = s.clamp(0.25, 4.0);
             CommandAction::Continue
         }
 
