@@ -2853,7 +2853,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "miniter-audio"
 version = "0.1.35"
-source = "git+https://github.com/mlm-games/Miniter?rev=3bfa73ebfa46586a45e73e890cb37f43c60e58cb#3bfa73ebfa46586a45e73e890cb37f43c60e58cb"
+source = "git+https://github.com/mlm-games/Miniter?rev=571e4824313cebad01bd468b44deefd510c5a5ce#571e4824313cebad01bd468b44deefd510c5a5ce"
 dependencies = [
  "cpal",
  "log",
@@ -2912,7 +2912,7 @@ dependencies = [
 [[package]]
 name = "muxfin"
 version = "0.7.1"
-source = "git+https://github.com/mlm-games/muxfin?rev=46fd9bc3a905acd984accd052f774e0be68b915d#46fd9bc3a905acd984accd052f774e0be68b915d"
+source = "git+https://github.com/mlm-games/muxfin?rev=b802759c0f110444ac15848d98d898562dddea27#b802759c0f110444ac15848d98d898562dddea27"
 dependencies = [
  "bytes",
  "mkv-element",

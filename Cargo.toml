@@ -11,8 +11,8 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 anyhow = "1"
 crossbeam-channel = "0.5"
-miniter-audio = { git = "https://github.com/mlm-games/Miniter", rev = "3bfa73ebfa46586a45e73e890cb37f43c60e58cb", default-features = false, features = ["output", "resample"] }
-muxfin = { git = "https://github.com/mlm-games/muxfin", rev = "46fd9bc3a905acd984accd052f774e0be68b915d", features = ["media"] }
+miniter-audio = { git = "https://github.com/mlm-games/Miniter", rev = "571e4824313cebad01bd468b44deefd510c5a5ce", default-features = false, features = ["output", "resample"] }
+muxfin = { git = "https://github.com/mlm-games/muxfin", rev = "b802759c0f110444ac15848d98d898562dddea27", features = ["media"] }
 env_logger = "0.11"
 log = "0.4"
 symphonia = { version = "0.6", features = ["all"] }
